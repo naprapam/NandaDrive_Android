@@ -387,12 +387,7 @@ class AutoBackupWorker(
         return offset >= totalBytes
     }
 
-    private fun callMasterApi(webUrl: String, token: String, method: String, args: JSONArray): JSONObject {
-        val payload = JSONObject().apply {
-            put("token", token)
-            put("method", method)
-            put("args", args)
-        }
+    private fun executeMasterPost(webUrl: String, payload: JSONObject): JSONObject {
         val conn = (URL(webUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -409,9 +404,43 @@ class AutoBackupWorker(
         if (responseText.isBlank()) {
             throw IllegalStateException("Respons kosong dari Master (HTTP $code)")
         }
-        val json = JSONObject(responseText)
+        return JSONObject(responseText)
+    }
+
+    private fun callMasterApi(webUrl: String, token: String, method: String, args: JSONArray): JSONObject {
+        val cleanTok = token.trim()
+        // Percobaan 1: format { token, method, args } (jika doPost Master otomatis menyisipkan token sebagai argumen pertama)
+        val payload1 = JSONObject().apply {
+            put("token", cleanTok)
+            put("method", method)
+            put("args", args)
+        }
+        var json = executeMasterPost(webUrl, payload1)
         if (!json.optBoolean("ok", false)) {
-            throw IllegalStateException(json.optString("error", "API $method gagal"))
+            val err1 = json.optString("error", "")
+            // Jika Master memanggil handler(args...) langsung tanpa menyisipkan token ke args[0],
+            // maka argumen pertama yang diterima handler adalah args[0] ("mydrive"/"root") dan dianggap Unauthorized.
+            // Otomatis coba ulang dengan menyertakan token sebagai args[0] + action/method!
+            if (err1.contains("Unauthorized", ignoreCase = true) || err1.contains("AUTH:", ignoreCase = true)) {
+                val argsWithToken = JSONArray().apply {
+                    put(cleanTok)
+                    for (i in 0 until args.length()) {
+                        put(args.get(i))
+                    }
+                }
+                val payload2 = JSONObject().apply {
+                    put("token", cleanTok)
+                    put("method", method)
+                    put("action", method)
+                    put("args", argsWithToken)
+                }
+                val json2 = executeMasterPost(webUrl, payload2)
+                if (json2.optBoolean("ok", false)) {
+                    return json2
+                }
+                throw IllegalStateException(json2.optString("error", "API $method gagal"))
+            }
+            throw IllegalStateException(err1.ifBlank { "API $method gagal" })
         }
         return json
     }
