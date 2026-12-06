@@ -144,7 +144,15 @@ class AutoBackupWorker(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Backup gagal: ${e.message}", e)
-            val msg = "Error: ${e.message ?: e.javaClass.simpleName}"
+            val rawErr = e.message ?: e.javaClass.simpleName
+            if (rawErr.contains("Unauthorized", ignoreCase = true) || rawErr.contains("AUTH:", ignoreCase = true)) {
+                BackupPrefs.saveSessionToken(ctx, "")
+                val msg = "Sesi login kedaluwarsa (Unauthorized). Silakan keluar & login ulang di halaman utama aplikasi, lalu jalankan backup lagi."
+                BackupPrefs.saveLastStatus(ctx, msg)
+                showNotification(ctx, "Backup Gagal (Login Ulang)", msg)
+                return@withContext Result.failure()
+            }
+            val msg = "Error: $rawErr"
             BackupPrefs.saveLastStatus(ctx, msg)
             showNotification(ctx, "Backup Gagal", msg)
             return@withContext Result.retry()

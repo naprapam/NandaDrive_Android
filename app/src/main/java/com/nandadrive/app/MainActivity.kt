@@ -103,13 +103,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                val js = "(sessionStorage.getItem('nd_token') || sessionStorage.getItem('cp_token') || '')"
-                view?.evaluateJavascript(js) { raw ->
-                    val token = raw?.trim('"')?.takeIf { it.isNotBlank() && it != "null" } ?: ""
-                    if (token.isNotEmpty()) {
-                        BackupPrefs.saveSessionToken(this@MainActivity, token)
-                    }
-                }
+                injectTokenSyncScript(view)
             }
         }
 
@@ -188,12 +182,84 @@ class MainActivity : AppCompatActivity() {
                 if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
-                    showNativeQuickMenu()
+                    syncTokenFromWebView {
+                        showNativeQuickMenu()
+                    }
                 }
             }
         })
 
         webView.loadUrl(BackupPrefs.getWebUrl(this))
+    }
+
+    private fun injectTokenSyncScript(view: WebView?) {
+        val js = """
+            (function() {
+              try {
+                function grabToken() {
+                  var keys = ['nd_token', 'cp_token', 'token', 'session_token', 'auth_token'];
+                  for (var i = 0; i < keys.length; i++) {
+                    var v = sessionStorage.getItem(keys[i]) || localStorage.getItem(keys[i]);
+                    if (v && v !== 'null' && v !== 'undefined' && v.trim() !== '') {
+                      if (window.NandaAndroid && window.NandaAndroid.syncToken) {
+                        window.NandaAndroid.syncToken(v.trim());
+                      }
+                      return v.trim();
+                    }
+                  }
+                  if (typeof STATE !== 'undefined' && STATE && STATE.token) {
+                    if (window.NandaAndroid && window.NandaAndroid.syncToken) {
+                      window.NandaAndroid.syncToken(String(STATE.token).trim());
+                    }
+                    return String(STATE.token).trim();
+                  }
+                  return '';
+                }
+                grabToken();
+                if (!window.__ndTokenWatcherInstalled) {
+                  window.__ndTokenWatcherInstalled = true;
+                  var origSetItem = Storage.prototype.setItem;
+                  Storage.prototype.setItem = function(k, v) {
+                    origSetItem.apply(this, arguments);
+                    if (k === 'nd_token' || k === 'cp_token' || k === 'token') {
+                      if (v && window.NandaAndroid && window.NandaAndroid.syncToken) {
+                        window.NandaAndroid.syncToken(String(v).trim());
+                      }
+                    }
+                  };
+                  setInterval(grabToken, 3000);
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
+    }
+
+    private fun syncTokenFromWebView(onComplete: () -> Unit) {
+        if (!::webView.isInitialized) {
+            onComplete()
+            return
+        }
+        val js = """
+            (function() {
+              try {
+                var keys = ['nd_token', 'cp_token', 'token', 'session_token', 'auth_token'];
+                for (var i = 0; i < keys.length; i++) {
+                  var v = sessionStorage.getItem(keys[i]) || localStorage.getItem(keys[i]);
+                  if (v && v !== 'null' && v !== 'undefined' && v.trim() !== '') return v.trim();
+                }
+                if (typeof STATE !== 'undefined' && STATE && STATE.token) return String(STATE.token).trim();
+              } catch (e) {}
+              return '';
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { raw ->
+            val token = raw?.trim('"')?.takeIf { it.isNotBlank() && it != "null" } ?: ""
+            if (token.isNotEmpty()) {
+                BackupPrefs.saveSessionToken(this, token)
+            }
+            onComplete()
+        }
     }
 
     private fun isInternalWebAppUrl(url: String): Boolean {
@@ -238,8 +304,10 @@ class MainActivity : AppCompatActivity() {
                     }
                     1 -> folderBackupPickerLauncher.launch(null)
                     2 -> {
-                        AutoBackupWorker.runNow(this)
-                        Toast.makeText(this, "Memulai backup di latar belakang…", Toast.LENGTH_SHORT).show()
+                        syncTokenFromWebView {
+                            AutoBackupWorker.runNow(this)
+                            Toast.makeText(this, "Memulai backup di latar belakang…", Toast.LENGTH_SHORT).show()
+                        }
                     }
                     3 -> showLastBackupStatusDialog()
                     4 -> {
@@ -299,7 +367,9 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidBridge {
         @JavascriptInterface
         fun openNativeBackupMenu() {
-            runOnUiThread { showNativeQuickMenu() }
+            runOnUiThread {
+                syncTokenFromWebView { showNativeQuickMenu() }
+            }
         }
 
         @JavascriptInterface
