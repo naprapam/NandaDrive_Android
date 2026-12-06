@@ -84,7 +84,7 @@ class AutoBackupWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val ctx = applicationContext
-        val token = BackupPrefs.getSessionToken(ctx)
+        val token = BackupPrefs.getBackupToken(ctx)
         val webUrl = BackupPrefs.getWebUrl(ctx)
         val folders = BackupPrefs.getFolderUris(ctx)
 
@@ -145,13 +145,16 @@ class AutoBackupWorker(
         } catch (e: Exception) {
             Log.e(TAG, "Backup gagal: ${e.message}", e)
             val rawErr = e.message ?: e.javaClass.simpleName
-            if (rawErr.contains("Unauthorized", ignoreCase = true) || rawErr.contains("AUTH:", ignoreCase = true)) {
+            if (e is MasterApiException && e.isAuth) {
+                // Hanya error "AUTH:" dari Master yang berarti sesi/token bermasalah.
+                BackupPrefs.clearDeviceToken(ctx)
                 BackupPrefs.clearSessionToken(ctx)
-                val msg = "Sesi login kedaluwarsa (Unauthorized). Silakan keluar & login ulang di halaman utama aplikasi, lalu jalankan backup lagi."
+                val msg = "Sesi login backup tidak valid/kedaluwarsa ($rawErr). Buka aplikasi, login ulang, lalu jalankan backup lagi."
                 BackupPrefs.saveLastStatus(ctx, msg)
                 showNotification(ctx, "Backup Gagal (Login Ulang)", msg)
                 return@withContext Result.failure()
             }
+            // Error lain (mis. SECRET_KEY Worker tidak cocok) ditampilkan apa adanya agar mudah didiagnosis.
             val msg = "Error: $rawErr"
             BackupPrefs.saveLastStatus(ctx, msg)
             showNotification(ctx, "Backup Gagal", msg)
@@ -210,6 +213,9 @@ class AutoBackupWorker(
                     stats.uploaded += subStats.uploaded
                     stats.skippedExisting += subStats.skippedExisting
                     stats.errors.addAll(subStats.errors)
+                } catch (e: MasterApiException) {
+                    if (e.isAuth) throw e
+                    stats.errors.add("Gagal folder '$childName': ${e.message}")
                 } catch (e: Exception) {
                     stats.errors.add("Gagal folder '$childName': ${e.message}")
                 }
@@ -237,6 +243,9 @@ class AutoBackupWorker(
                     } else {
                         stats.errors.add("Gagal upload '$childName'")
                     }
+                } catch (e: MasterApiException) {
+                    if (e.isAuth) throw e
+                    stats.errors.add("Gagal upload '$childName': ${e.message}")
                 } catch (e: Exception) {
                     stats.errors.add("Gagal upload '$childName': ${e.message}")
                 }
@@ -318,8 +327,8 @@ class AutoBackupWorker(
         val workerId = session.optString("workerId")
         val targetParentId = session.optString("parentId", parentId)
 
-        if (uploadUrl.isBlank() || driveFileId.isBlank()) {
-            throw IllegalStateException("Metadata sesi resumable kosong")
+        if (uploadUrl.isBlank()) {
+            throw IllegalStateException("URL sesi resumable kosong")
         }
 
         ctx.contentResolver.openInputStream(doc.uri)?.use { input ->
@@ -354,7 +363,7 @@ class AutoBackupWorker(
             var readTotal = 0
             while (readTotal < toRead) {
                 val r = input.read(buffer, readTotal, toRead - readTotal)
-                if (r <= 0) break
+                if (r < 0) break
                 readTotal += r
             }
             if (readTotal <= 0) break
@@ -363,87 +372,33 @@ class AutoBackupWorker(
             val conn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "PUT"
                 doOutput = true
+                instanceFollowRedirects = false // 308 "Resume Incomplete" bukan redirect
                 connectTimeout = 30_000
                 readTimeout = 120_000
+                setFixedLengthStreamingMode(readTotal) // Content-Length tidak boleh di-set manual
                 setRequestProperty("Content-Range", "bytes $offset-$end/$totalBytes")
-                setRequestProperty("Content-Length", readTotal.toString())
             }
-            conn.outputStream.use { out ->
-                out.write(buffer, 0, readTotal)
-                out.flush()
-            }
-
-            val code = conn.responseCode
-            val errBody = if (code !in listOf(200, 201, 308)) {
-                conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            } else ""
-            conn.disconnect()
-            if (code == 308 || code == 200 || code == 201) {
-                offset += readTotal
-            } else {
-                throw IllegalStateException("Chunk HTTP $code: $errBody")
+            try {
+                conn.outputStream.use { out ->
+                    out.write(buffer, 0, readTotal)
+                    out.flush()
+                }
+                val code = conn.responseCode
+                if (code == 200 || code == 201 || code == 308) {
+                    offset += readTotal
+                } else {
+                    val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    throw IllegalStateException("Chunk HTTP $code: $errBody")
+                }
+            } finally {
+                conn.disconnect()
             }
         }
         return offset >= totalBytes
     }
 
-    private fun executeMasterPost(webUrl: String, payload: JSONObject): JSONObject {
-        val conn = (URL(webUrl).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            doOutput = true
-            instanceFollowRedirects = true
-            connectTimeout = 30_000
-            readTimeout = 60_000
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-        }
-        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val stream = if (code >= 400) conn.errorStream else conn.inputStream
-        val responseText = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-        conn.disconnect()
-        if (responseText.isBlank()) {
-            throw IllegalStateException("Respons kosong dari Master (HTTP $code)")
-        }
-        return JSONObject(responseText)
-    }
-
-    private fun callMasterApi(webUrl: String, token: String, method: String, args: JSONArray): JSONObject {
-        val cleanTok = token.trim()
-        // Percobaan 1: format { token, method, args } (jika doPost Master otomatis menyisipkan token sebagai argumen pertama)
-        val payload1 = JSONObject().apply {
-            put("token", cleanTok)
-            put("method", method)
-            put("args", args)
-        }
-        var json = executeMasterPost(webUrl, payload1)
-        if (!json.optBoolean("ok", false)) {
-            val err1 = json.optString("error", "")
-            // Jika Master memanggil handler(args...) langsung tanpa menyisipkan token ke args[0],
-            // maka argumen pertama yang diterima handler adalah args[0] ("mydrive"/"root") dan dianggap Unauthorized.
-            // Otomatis coba ulang dengan menyertakan token sebagai args[0] + action/method!
-            if (err1.contains("Unauthorized", ignoreCase = true) || err1.contains("AUTH:", ignoreCase = true)) {
-                val argsWithToken = JSONArray().apply {
-                    put(cleanTok)
-                    for (i in 0 until args.length()) {
-                        put(args.get(i))
-                    }
-                }
-                val payload2 = JSONObject().apply {
-                    put("token", cleanTok)
-                    put("method", method)
-                    put("action", method)
-                    put("args", argsWithToken)
-                }
-                val json2 = executeMasterPost(webUrl, payload2)
-                if (json2.optBoolean("ok", false)) {
-                    return json2
-                }
-                throw IllegalStateException(json2.optString("error", "API $method gagal"))
-            }
-            throw IllegalStateException(err1.ifBlank { "API $method gagal" })
-        }
-        return json
-    }
+    private fun callMasterApi(webUrl: String, token: String, method: String, args: JSONArray): JSONObject =
+        MasterApi.call(webUrl, token, method, args)
 
     private fun ensureNotificationChannel(ctx: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

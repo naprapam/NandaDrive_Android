@@ -16,3 +16,10 @@ Project Android Studio (Kotlin) siap build menjadi `.apk` menggunakan **GitHub A
   - Pilih folder lokal HP (misalnya `DCIM/Camera`, `Documents`, `Download`) via Android Storage Access Framework (`OpenDocumentTree`).
   - Aktifkan/matikan **Backup Otomatis** (berjalan tiap 1 jam via `WorkManager` saat terhubung Wi-Fi dan baterai aman, langsung mengunggah ke folder `Backup Perangkat / [Model HP]` di pool).
   - Tombol **Jalankan Backup Sekarang** untuk sinkronisasi manual instan.
+
+## Catatan Perbaikan (v8)
+- **Build error**: baris `startsWith(""")` di `MainActivity.cleanToken` tidak valid di Kotlin -> diperbaiki.
+- **"Sesi login kedaluwarsa (Unauthorized)"**: pesan `Unauthorized` ternyata juga dikirim **Worker** saat `SECRET_KEY` Worker != Master. Aplikasi salah mengira itu masalah login. Sekarang hanya error berawalan `AUTH:` yang dianggap masalah login; error lain ditampilkan apa adanya (mis. `WORKER nama: Unauthorized: SECRET_KEY ...`).
+- **Token 12 jam**: token sesi web habis tiap 12 jam, sedangkan backup jalan tiap jam. Master kini punya `issueDeviceToken` (90 hari, hanya untuk backup) dan aplikasi menukarnya otomatis setelah login.
+- **File > 4 MB**: sebelumnya selalu gagal ("Metadata sesi resumable kosong"); diperbaiki, dan upload chunk memakai `setFixedLengthStreamingMode`.
+- **Download file** dari WebView sekarang disimpan ke folder Download lewat jembatan native `saveFile`.

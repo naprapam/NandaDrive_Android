@@ -14,6 +14,8 @@ object BackupPrefs {
     private const val KEY_WIFI_ONLY = "auto_backup_wifi_only"
     private const val KEY_WEB_URL = "custom_web_app_url"
     private const val KEY_SESSION_TOKEN = "cp_session_token"
+    private const val KEY_DEVICE_TOKEN = "cp_device_token"
+    private const val KEY_DEVICE_FROM = "cp_device_token_from_session"
     private const val KEY_LAST_STATUS = "last_backup_status"
     private const val KEY_LAST_TIME = "last_backup_time"
 
@@ -42,6 +44,25 @@ object BackupPrefs {
     fun getSessionToken(ctx: Context): String {
         return prefs(ctx).getString(KEY_SESSION_TOKEN, "").orEmpty().trim()
     }
+
+    /** Token perangkat berumur panjang (khusus backup), ditukar dari token sesi web. */
+    fun getDeviceToken(ctx: Context): String =
+        prefs(ctx).getString(KEY_DEVICE_TOKEN, "").orEmpty().trim()
+
+    fun saveDeviceToken(ctx: Context, token: String, fromSession: String) {
+        prefs(ctx).edit().putString(KEY_DEVICE_TOKEN, token.trim()).putString(KEY_DEVICE_FROM, fromSession).apply()
+    }
+
+    fun clearDeviceToken(ctx: Context) {
+        prefs(ctx).edit().remove(KEY_DEVICE_TOKEN).remove(KEY_DEVICE_FROM).apply()
+    }
+
+    fun getDeviceTokenSource(ctx: Context): String =
+        prefs(ctx).getString(KEY_DEVICE_FROM, "").orEmpty()
+
+    /** Token yang dipakai backup: token perangkat jika ada, jika tidak token sesi. */
+    fun getBackupToken(ctx: Context): String =
+        getDeviceToken(ctx).ifBlank { getSessionToken(ctx) }
 
     fun isBackupEnabled(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_ENABLED, false)
 

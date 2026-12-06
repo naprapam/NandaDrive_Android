@@ -10,6 +10,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Message
+import android.provider.MediaStore
+import android.content.ContentValues
+import android.util.Base64
+import java.io.File
 import android.view.View
 import android.webkit.*
 import android.widget.ProgressBar
@@ -21,6 +25,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONArray
 import java.text.DateFormat
 import java.util.Date
 
@@ -55,6 +60,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val storagePermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -68,6 +77,12 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
 
         webView = findViewById(R.id.webView)
@@ -202,7 +217,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun cleanToken(raw: String?): String {
         var t = raw?.trim().orEmpty()
-        while (t.length >= 2 && ((t.startsWith(""") && t.endsWith(""")) || (t.startsWith("'") && t.endsWith("'")))) {
+        val dq = '"'
+        val sq = '\''
+        while (t.length >= 2 && ((t.first() == dq && t.last() == dq) || (t.first() == sq && t.last() == sq))) {
             t = t.substring(1, t.length - 1).trim()
         }
         return if (t == "null" || t == "undefined") "" else t
@@ -400,10 +417,10 @@ class MainActivity : AppCompatActivity() {
         }
         val status = BackupPrefs.getLastStatus(this)
         val token = BackupPrefs.getSessionToken(this)
-        val tokenPreview = if (token.isBlank()) {
-            "Belum tersimpan"
-        } else {
-            "Tersimpan (${token.take(8)}… | ${token.length} karakter)"
+        val tokenPreview = when {
+            BackupPrefs.getDeviceToken(this).isNotBlank() -> "Token perangkat backup aktif (berlaku ±90 hari)"
+            token.isNotBlank() -> "Hanya token sesi web (berlaku 12 jam) — menunggu penukaran token perangkat"
+            else -> "Belum tersimpan (login dulu di halaman utama)"
         }
         val folders = BackupPrefs.getFolderUris(this)
 
@@ -442,6 +459,34 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    @Volatile private var exchanging = false
+
+    /**
+     * Token sesi web hanya berlaku 12 jam, sedangkan backup berjalan di latar belakang tiap jam.
+     * Karena itu begitu login, token sesi ditukar dengan token perangkat (±90 hari, hanya untuk backup).
+     */
+    private fun exchangeDeviceToken(sessionToken: String) {
+        if (exchanging) return
+        if (BackupPrefs.getDeviceToken(this).isNotBlank() &&
+            BackupPrefs.getDeviceTokenSource(this) == sessionToken) return
+        val webUrl = BackupPrefs.getWebUrl(this)
+        if (webUrl.isBlank() || webUrl.contains("GANTI_DENGAN")) return
+        exchanging = true
+        Thread {
+            try {
+                val res = MasterApi.call(webUrl, sessionToken, "issueDeviceToken", JSONArray())
+                val dev = res.optJSONObject("result")?.optString("token").orEmpty()
+                if (dev.isNotBlank()) {
+                    BackupPrefs.saveDeviceToken(this, dev, sessionToken)
+                }
+            } catch (_: Exception) {
+                // Diam-diam: jika Master belum diperbarui, backup tetap memakai token sesi.
+            } finally {
+                exchanging = false
+            }
+        }.start()
+    }
+
     inner class AndroidBridge {
         @JavascriptInterface
         fun openNativeBackupMenu() {
@@ -463,6 +508,36 @@ class MainActivity : AppCompatActivity() {
             val clean = cleanToken(token)
             if (clean.isNotEmpty()) {
                 BackupPrefs.saveSessionToken(this@MainActivity, clean)
+                exchangeDeviceToken(clean)
+            }
+        }
+
+        /** Simpan file hasil download dari halaman web (base64) ke folder Download. */
+        @JavascriptInterface
+        fun saveFile(name: String, mime: String, b64: String): Boolean {
+            return try {
+                val safeName = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").ifBlank { "file" }
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                val type = mime.ifBlank { "application/octet-stream" }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                        put(MediaStore.Downloads.MIME_TYPE, type)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("Gagal membuat file")
+                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                } else {
+                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    dir.mkdirs()
+                    File(dir, safeName).writeBytes(bytes)
+                }
+                runOnUiThread { Toast.makeText(this@MainActivity, "Tersimpan di Download: $safeName", Toast.LENGTH_LONG).show() }
+                true
+            } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this@MainActivity, "Gagal menyimpan: ${e.message}", Toast.LENGTH_LONG).show() }
+                false
             }
         }
 
