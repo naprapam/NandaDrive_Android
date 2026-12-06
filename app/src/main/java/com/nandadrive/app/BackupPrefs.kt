@@ -35,6 +35,10 @@ object BackupPrefs {
         }
     }
 
+    fun clearSessionToken(ctx: Context) {
+        prefs(ctx).edit().remove(KEY_SESSION_TOKEN).apply()
+    }
+
     fun getSessionToken(ctx: Context): String {
         return prefs(ctx).getString(KEY_SESSION_TOKEN, "").orEmpty().trim()
     }

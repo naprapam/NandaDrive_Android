@@ -19,6 +19,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.text.DateFormat
 import java.util.Date
 
@@ -44,7 +46,6 @@ class MainActivity : AppCompatActivity() {
             try {
                 contentResolver.takePersistableUriPermission(uri, takeFlags)
             } catch (_: SecurityException) {
-                // Abaikan jika provider tidak mendukung persistable permission
             }
             BackupPrefs.addFolderUri(this, uri)
             Toast.makeText(this, "Folder backup ditambahkan", Toast.LENGTH_SHORT).show()
@@ -56,7 +57,7 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* optional */ }
+    ) { }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,6 +94,15 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(AndroidBridge(), "NandaAndroid")
 
+        // Injeksi ke SEMUA frame (termasuk iframe sandbox *.googleusercontent.com milik Apps Script)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(
+                webView,
+                buildAllFramesTokenSyncScript(),
+                setOf("*")
+            )
+        }
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
@@ -103,7 +113,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                injectTokenSyncScript(view)
+                view?.evaluateJavascript(buildAllFramesTokenSyncScript(), null)
             }
         }
 
@@ -182,9 +192,7 @@ class MainActivity : AppCompatActivity() {
                 if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
-                    syncTokenFromWebView {
-                        showNativeQuickMenu()
-                    }
+                    showNativeQuickMenu()
                 }
             }
         })
@@ -192,75 +200,142 @@ class MainActivity : AppCompatActivity() {
         webView.loadUrl(BackupPrefs.getWebUrl(this))
     }
 
-    private fun injectTokenSyncScript(view: WebView?) {
-        val js = """
-            (function() {
-              try {
-                function grabToken() {
-                  var keys = ['nd_token', 'cp_token', 'token', 'session_token', 'auth_token'];
-                  for (var i = 0; i < keys.length; i++) {
-                    var v = sessionStorage.getItem(keys[i]) || localStorage.getItem(keys[i]);
-                    if (v && v !== 'null' && v !== 'undefined' && v.trim() !== '') {
-                      if (window.NandaAndroid && window.NandaAndroid.syncToken) {
-                        window.NandaAndroid.syncToken(v.trim());
-                      }
-                      return v.trim();
-                    }
-                  }
-                  if (typeof STATE !== 'undefined' && STATE && STATE.token) {
-                    if (window.NandaAndroid && window.NandaAndroid.syncToken) {
-                      window.NandaAndroid.syncToken(String(STATE.token).trim());
-                    }
-                    return String(STATE.token).trim();
-                  }
-                  return '';
-                }
-                grabToken();
-                if (!window.__ndTokenWatcherInstalled) {
-                  window.__ndTokenWatcherInstalled = true;
-                  var origSetItem = Storage.prototype.setItem;
-                  Storage.prototype.setItem = function(k, v) {
-                    origSetItem.apply(this, arguments);
-                    if (k === 'nd_token' || k === 'cp_token' || k === 'token') {
-                      if (v && window.NandaAndroid && window.NandaAndroid.syncToken) {
-                        window.NandaAndroid.syncToken(String(v).trim());
-                      }
-                    }
-                  };
-                  setInterval(grabToken, 3000);
-                }
-              } catch (e) {}
-            })();
-        """.trimIndent()
-        view?.evaluateJavascript(js, null)
+    private fun cleanToken(raw: String?): String {
+        var t = raw?.trim().orEmpty()
+        while (t.length >= 2 && ((t.startsWith(""") && t.endsWith(""")) || (t.startsWith("'") && t.endsWith("'")))) {
+            t = t.substring(1, t.length - 1).trim()
+        }
+        return if (t == "null" || t == "undefined") "" else t
     }
 
-    private fun syncTokenFromWebView(onComplete: () -> Unit) {
-        if (!::webView.isInitialized) {
-            onComplete()
-            return
-        }
-        val js = """
-            (function() {
-              try {
-                var keys = ['nd_token', 'cp_token', 'token', 'session_token', 'auth_token'];
-                for (var i = 0; i < keys.length; i++) {
-                  var v = sessionStorage.getItem(keys[i]) || localStorage.getItem(keys[i]);
-                  if (v && v !== 'null' && v !== 'undefined' && v.trim() !== '') return v.trim();
-                }
-                if (typeof STATE !== 'undefined' && STATE && STATE.token) return String(STATE.token).trim();
-              } catch (e) {}
-              return '';
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js) { raw ->
-            val token = raw?.trim('"')?.takeIf { it.isNotBlank() && it != "null" } ?: ""
-            if (token.isNotEmpty()) {
-                BackupPrefs.saveSessionToken(this, token)
+    private fun buildAllFramesTokenSyncScript(): String = """
+        (function() {
+          if (window.__ndAllFrameSyncInstalled) return;
+          window.__ndAllFrameSyncInstalled = true;
+
+          function clean(v) {
+            if (!v) return '';
+            v = String(v).trim();
+            while (v.length >= 2 && ((v[0] === '"' && v[v.length - 1] === '"') || (v[0] === "'" && v[v.length - 1] === "'"))) {
+              v = v.slice(1, -1).trim();
             }
-            onComplete()
-        }
-    }
+            if (v === 'null' || v === 'undefined') return '';
+            return v;
+          }
+
+          function sendToken(raw) {
+            var t = clean(raw);
+            if (!t) return;
+            window.__ND_CAPTURED_TOKEN = t;
+            try {
+              if (window.NandaAndroid && window.NandaAndroid.syncToken) {
+                window.NandaAndroid.syncToken(t);
+              }
+            } catch (e) {}
+          }
+
+          function scanStorage() {
+            try {
+              var keys = ['nd_token', 'cp_token', 'token', 'session_token', 'auth_token'];
+              for (var i = 0; i < keys.length; i++) {
+                var v1 = window.sessionStorage && window.sessionStorage.getItem(keys[i]);
+                if (clean(v1)) { sendToken(v1); return; }
+                var v2 = window.localStorage && window.localStorage.getItem(keys[i]);
+                if (clean(v2)) { sendToken(v2); return; }
+              }
+              if (typeof STATE !== 'undefined' && STATE && STATE.token) {
+                sendToken(STATE.token);
+              }
+            } catch (e) {}
+          }
+
+          try {
+            var origSetItem = Storage.prototype.setItem;
+            Storage.prototype.setItem = function(k, v) {
+              origSetItem.apply(this, arguments);
+              if (k === 'nd_token' || k === 'cp_token' || k === 'token' || k === 'session_token' || k === 'auth_token') {
+                sendToken(v);
+              }
+            };
+            var origRemoveItem = Storage.prototype.removeItem;
+            Storage.prototype.removeItem = function(k) {
+              origRemoveItem.apply(this, arguments);
+              if (k === 'nd_token' || k === 'cp_token') {
+                try {
+                  if (window.NandaAndroid && window.NandaAndroid.clearToken) {
+                    window.NandaAndroid.clearToken();
+                  }
+                } catch (e) {}
+              }
+            };
+          } catch (e) {}
+
+          try {
+            var origFetch = window.fetch;
+            if (origFetch) {
+              window.fetch = function(input, init) {
+                try {
+                  if (init && init.body && typeof init.body === 'string') {
+                    var reqObj = JSON.parse(init.body);
+                    if (reqObj && reqObj.token && reqObj.method !== 'login') {
+                      sendToken(reqObj.token);
+                    }
+                  }
+                } catch (e) {}
+                return origFetch.apply(this, arguments).then(function(resp) {
+                  try {
+                    resp.clone().json().then(function(data) {
+                      if (data && data.result && data.result.token) {
+                        sendToken(data.result.token);
+                      }
+                    }).catch(function() {});
+                  } catch (e) {}
+                  return resp;
+                });
+              };
+            }
+          } catch (e) {}
+
+          // Hook google.script.run.* calls (argumen pertama adalah token sesi)
+          function hookGasRun() {
+            try {
+              if (!window.google || !window.google.script || !window.google.script.run) return false;
+              var runner = window.google.script.run;
+              if (runner.__ndWrapped) return true;
+              var proxy = new Proxy(runner, {
+                get: function(target, prop) {
+                  var val = target[prop];
+                  if (prop === '__ndWrapped') return true;
+                  if (typeof val !== 'function') return val;
+                  if (prop === 'withSuccessHandler' || prop === 'withFailureHandler' || prop === 'withUserObject') {
+                    return function() {
+                      var next = val.apply(target, arguments);
+                      return new Proxy(next, this);
+                    }.bind(this);
+                  }
+                  return function() {
+                    if (arguments.length > 0 && typeof arguments[0] === 'string' && prop !== 'login' && prop !== 'register' && prop !== 'getPublicFolder') {
+                      sendToken(arguments[0]);
+                    }
+                    return val.apply(target, arguments);
+                  };
+                }
+              });
+              window.google.script.run = proxy;
+              return true;
+            } catch (e) {
+              return false;
+            }
+          }
+
+          scanStorage();
+          hookGasRun();
+          setInterval(function() {
+            scanStorage();
+            hookGasRun();
+          }, 1500);
+        })();
+    """.trimIndent()
 
     private fun isInternalWebAppUrl(url: String): Boolean {
         val u = url.lowercase()
@@ -282,12 +357,12 @@ class MainActivity : AppCompatActivity() {
     private fun showNativeQuickMenu() {
         val enabled = BackupPrefs.isBackupEnabled(this)
         val folderCount = BackupPrefs.getFolderUris(this).size
-        val hasToken = BackupPrefs.getSessionToken(this).isNotBlank()
+        val token = BackupPrefs.getSessionToken(this)
         val options = arrayOf(
             if (enabled) "Matikan Backup Otomatis (Aktif • $folderCount folder)" else "Aktifkan Backup Otomatis ($folderCount folder)",
             "Tambah Folder Backup Perangkat",
             "Jalankan Backup Sekarang",
-            "Status Backup Terakhir (${if (hasToken) "Login OK" else "Belum Login"})",
+            "Status Backup Terakhir (${if (token.isNotBlank()) "Login OK" else "Belum Login"})",
             "Hapus Daftar Folder Backup",
             "Ubah URL Web App",
             "Keluar Aplikasi"
@@ -304,10 +379,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     1 -> folderBackupPickerLauncher.launch(null)
                     2 -> {
-                        syncTokenFromWebView {
-                            AutoBackupWorker.runNow(this)
-                            Toast.makeText(this, "Memulai backup di latar belakang…", Toast.LENGTH_SHORT).show()
-                        }
+                        AutoBackupWorker.runNow(this)
+                        Toast.makeText(this, "Memulai backup di latar belakang…", Toast.LENGTH_SHORT).show()
                     }
                     3 -> showLastBackupStatusDialog()
                     4 -> {
@@ -326,11 +399,16 @@ class MainActivity : AppCompatActivity() {
             if (it <= 0L) "-" else DateFormat.getDateTimeInstance().format(Date(it))
         }
         val status = BackupPrefs.getLastStatus(this)
-        val hasToken = BackupPrefs.getSessionToken(this).isNotBlank()
+        val token = BackupPrefs.getSessionToken(this)
+        val tokenPreview = if (token.isBlank()) {
+            "Belum tersimpan"
+        } else {
+            "Tersimpan (${token.take(8)}… | ${token.length} karakter)"
+        }
         val folders = BackupPrefs.getFolderUris(this)
 
         val msg = buildString {
-            appendLine("Token Login: ${if (hasToken) "Tersimpan" else "Belum tersimpan (login di halaman utama)"}")
+            appendLine("Token Login: $tokenPreview")
             appendLine("Jumlah Folder Terpilih: ${folders.size}")
             appendLine("Waktu Terakhir: $lastTime")
             appendLine()
@@ -367,9 +445,7 @@ class MainActivity : AppCompatActivity() {
     inner class AndroidBridge {
         @JavascriptInterface
         fun openNativeBackupMenu() {
-            runOnUiThread {
-                syncTokenFromWebView { showNativeQuickMenu() }
-            }
+            runOnUiThread { showNativeQuickMenu() }
         }
 
         @JavascriptInterface
@@ -384,7 +460,15 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun syncToken(token: String) {
-            BackupPrefs.saveSessionToken(this@MainActivity, token)
+            val clean = cleanToken(token)
+            if (clean.isNotEmpty()) {
+                BackupPrefs.saveSessionToken(this@MainActivity, clean)
+            }
+        }
+
+        @JavascriptInterface
+        fun clearToken() {
+            BackupPrefs.clearSessionToken(this@MainActivity)
         }
     }
 }
